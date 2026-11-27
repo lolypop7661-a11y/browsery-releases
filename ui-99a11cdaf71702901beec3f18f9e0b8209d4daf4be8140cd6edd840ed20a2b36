@@ -1,0 +1,14 @@
+{
+ "fetched": "2026-11-20T16:41:08.161Z",
+ "lists": {
+  "easylist.txt": "202611201638",
+  "ubo-filters.txt": "%timestamp%",
+  "ubo-quick-fixes.txt": "%timestamp%",
+  "ubo-badware.txt": "%timestamp%",
+  "ubo-resource-abuse.txt": "%timestamp%",
+  "easyprivacy.txt": "202611201638",
+  "ubo-privacy.txt": "%timestamp%",
+  "ubo-unbreak.txt": "%timestamp%"
+ },
+ "resources": 48
+}

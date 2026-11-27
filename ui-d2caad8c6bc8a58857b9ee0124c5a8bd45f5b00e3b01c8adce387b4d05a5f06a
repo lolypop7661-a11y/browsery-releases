@@ -1,0 +1,37 @@
+New tab scenes
+--------------
+Drawn live on this PC with three.js (https://threejs.org, MIT licence; the copy
+used is ui/vendor/three.module.js). Code: ui/scenes/living.
+
+props/   Temples, gates, trees, lanterns, figures and the rest were modelled and
+         rendered by the Browsery developer in Blender (tools/render/props.py) as
+         an albedo and a normal map each, so every scene can relight them.
+props-ai/, plates-ai/, posters-ai/, thumbs-ai/
+         The trees, cliffs, rocks, houses and lighthouse of the Anime Nature
+         scenes, and the pagodas, stone foxes, samurai, colossus, lighthouse and
+         cats of nine Blender backdrops (plates-ai/), made with AI
+         (machine-generated): each one drawn by Stable Diffusion XL (Stability
+         AI, CreativeML Open RAIL++-M licence) and turned into a 3D model by
+         Hunyuan3D-2 (Tencent; Tencent Hunyuan 3D 2.0 Community License,
+         https://github.com/Tencent/Hunyuan3D-2), both run on the developer's
+         PC, then rendered in Blender as an albedo and a normal map
+         (tools/render/hy3d) or placed in the backdrop and path-traced again
+         (tools/render/plates/build.py). Powered by Tencent Hunyuan. That
+         licence does not cover the European Union, the United Kingdom or South
+         Korea, so a PC set to one of those countries is shown the hand-made
+         props/ and plates/ and the posters and thumbnails made with them
+         (ui/scenes/aiprops.js).
+tex/moon.jpg
+         From the moon map by Solar System Scope / INOVE
+         (https://www.solarsystemscope.com/textures/), CC BY 4.0
+         (https://creativecommons.org/licenses/by/4.0/), resized.
+tex/signs.webp, text/
+         Japanese shop signs and poster titles set in Noto Sans CJK and Noto Serif
+         CJK (© Google, SIL Open Font License 1.1) and baked into images
+         (tools/render/signs.py, tools/render/retro_text.py).
+posters/, thumbs/
+         Frames of the scenes themselves, shown when WebGL is unavailable and in
+         the scene picker.
+
+Everything else (skies, clouds, water, grass, fog, light) is generated from
+noise and simple shapes while the scene runs; nothing is downloaded.
