@@ -1,0 +1,197 @@
+"""The quiet keeper: looks at the PC once, picks settings that keep it quiet, then keeps listening while
+it trains (graphics card temperature, fan speed and power draw, read from NVIDIA's driver every half
+minute) and backs off as soon as the card warms up or its fans speed up; when it stays cool and quiet
+it slowly does a little more. It also stops for anything fullscreen (a video, a game) and on battery.
+
+It is a feedback loop, like a thermostat: measure, adjust, measure again.
+"""
+import os
+import shutil
+import subprocess
+import time
+
+
+def _smi(fields):
+    exe = shutil.which('nvidia-smi')
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, f'--query-gpu={",".join(fields)}', '--format=csv,noheader,nounits'],
+                             capture_output=True, text=True, timeout=10, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)).stdout.strip().splitlines()
+    except Exception:
+        return None
+    if not out:
+        return None
+    values = [v.strip() for v in out[0].split(',')]
+    def num(v):
+        try:
+            return float(v)
+        except ValueError:
+            return None   # "[N/A]": not reported by this card
+    return {f: (v if f == 'name' else num(v)) for f, v in zip(fields, values)}
+
+
+def reading():
+    """The graphics card right now: temperature (°C), fan (%), power (W), power limit (W), busy (%)."""
+    r = _smi(['temperature.gpu', 'fan.speed', 'power.draw', 'power.limit', 'utilization.gpu'])
+    if not r:
+        return None
+    return {'temp': r['temperature.gpu'], 'fan': r['fan.speed'], 'power': r['power.draw'], 'limit': r['power.limit'], 'busy': r['utilization.gpu']}
+
+
+def specs():
+    import psutil
+    gpu = _smi(['name', 'memory.total'])
+    try:
+        battery = psutil.sensors_battery()
+    except Exception:
+        battery = None
+    return {
+        'gpu': gpu['name'] if gpu else None,
+        'vram_gb': round(gpu['memory.total'] / 1024, 1) if gpu and gpu['memory.total'] else 0,
+        'cpu_cores': psutil.cpu_count(logical=False) or psutil.cpu_count() or 0,
+        'ram_gb': round(psutil.virtual_memory().total / 2**30, 1),
+        'laptop': battery is not None,
+        'os': os.name,
+    }
+
+
+def plan(s):
+    """The settings for this PC, and why. `train` False means this PC should not train."""
+    if not s['gpu']:
+        return {'train': False, 'why': 'Training needs an NVIDIA graphics card.'}
+    if s['vram_gb'] < 6:
+        return {'train': False, 'why': f'The {s["gpu"]} has {s["vram_gb"]} GB of memory; training needs 6 GB.'}
+    if s['ram_gb'] < 8:
+        return {'train': False, 'why': 'Training needs 8 GB of memory.'}
+    if s['laptop']:
+        return {'train': True, 'share': 0.12, 'max_share': 0.2, 'batch': 2, 'memory_gb': 3, 'charging_only': True,
+                'why': f'A laptop with a {s["gpu"]}: very light, only while it is charging.'}
+    if s['vram_gb'] >= 12:
+        return {'train': True, 'share': 0.25, 'max_share': 0.4, 'batch': 8, 'memory_gb': 4, 'charging_only': False,
+                'why': f'A desktop with a {s["gpu"]} ({s["vram_gb"]:g} GB): light training, in short bursts.'}
+    return {'train': True, 'share': 0.18, 'max_share': 0.3, 'batch': 4, 'memory_gb': 3, 'charging_only': False,
+            'why': f'A desktop with a {s["gpu"]} ({s["vram_gb"]:g} GB): light training, in short bursts.'}
+
+
+def fullscreen():
+    """What is fullscreen (a video, a game, a presentation), or None. Windows' own answer."""
+    if os.name != 'nt':
+        return None
+    import ctypes
+    from ctypes import wintypes
+    state = ctypes.c_int(0)
+    try:
+        if ctypes.windll.shell32.SHQueryUserNotificationState(ctypes.byref(state)) != 0 or state.value not in (2, 3, 4, 7):
+            return None
+    except Exception:
+        return None
+    user32 = ctypes.windll.user32
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    title = ctypes.create_unicode_buffer(256)
+    try:
+        user32.GetWindowTextW(user32.GetForegroundWindow(), title, 256)
+    except Exception:
+        pass
+    return title.value or 'a fullscreen app'
+
+
+def on_battery():
+    try:
+        import psutil
+        b = psutil.sensors_battery()
+        return bool(b and not b.power_plugged)
+    except Exception:
+        return False
+
+
+class QuietKeeper:
+    """Paces the training: before each step it waits while something is fullscreen or (on a laptop) the
+    charger is out; after each step it rests long enough that the card works only `share` of the time,
+    and every 30 s it adjusts `share` to what keeps the card cool and its fans where they were."""
+
+    def __init__(self, settings, log, should_stop):
+        self.share = settings['share']
+        self.max_share = settings['max_share']
+        self.charging_only = settings.get('charging_only', False)
+        self.log = log
+        self.should_stop = should_stop
+        self.base = None
+        self.last_check = 0
+        self.calm = 0
+        self.now = None
+        self.paused = None
+        self.started = None
+
+    def baseline(self):
+        """How the card is before training: its usual temperature and fan speed (the fans may not go above)."""
+        samples = [r for r in (reading() for _ in range(5)) if r]
+        if samples:
+            pick = lambda key: min((s[key] for s in samples if s[key] is not None), default=None)
+            self.base = {'temp': pick('temp'), 'fan': pick('fan')}
+        self.now = samples[-1] if samples else None
+        return self.base
+
+    def _adjust(self):
+        r = reading()
+        if not r:
+            return
+        self.now = r
+        base = self.base or {'temp': r['temp'], 'fan': r['fan']}
+        too_hot = r['temp'] is not None and base['temp'] is not None and (r['temp'] > min(base['temp'] + 12, 72))
+        too_loud = r['fan'] is not None and base['fan'] is not None and r['fan'] > base['fan'] + 6
+        too_hungry = r['power'] is not None and r['limit'] and r['power'] > 0.55 * r['limit']
+        if too_hot or too_loud or too_hungry:
+            before = self.share
+            self.share = max(0.04, self.share * 0.7)
+            self.calm = 0
+            if before - self.share > 0.005:
+                why = 'warm' if too_hot else 'fans speeding up' if too_loud else 'drawing a lot of power'
+                temp = f'{r["temp"]:.0f}°C' if r['temp'] is not None else '?°C'
+                fan = f'{r["fan"]:.0f}%' if r['fan'] is not None else '?'
+                self.log(f'quieter: the card is {why} ({temp}, fan {fan}): working {self.share:.0%} of the time')
+        else:
+            self.calm += 1
+            near = r['temp'] is not None and base['temp'] is not None and r['temp'] > base['temp'] + 8
+            if self.calm >= 2 and not near and self.share < self.max_share:
+                self.share = min(self.max_share, self.share * 1.1)
+                self.calm = 0
+
+    def before_step(self):
+        told = None
+        while True:
+            if self.should_stop():
+                raise KeyboardInterrupt
+            why = fullscreen()
+            if not why and self.charging_only and on_battery():
+                why = 'on battery'
+            if why:
+                if told != why:
+                    self.log(f'paused: {why}')
+                    told = why
+                self.paused = why
+                time.sleep(5)
+                continue
+            if told:
+                self.log('carrying on')
+                self.paused = None
+                time.sleep(20)   # a moment after the video or game ends
+            break
+        if time.time() - self.last_check > 30:
+            self.last_check = time.time()
+            self._adjust()
+        self.started = time.perf_counter()
+
+    def after_step(self):
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+        except Exception:
+            pass
+        spent = time.perf_counter() - (self.started or time.perf_counter())
+        end = time.time() + spent * (1 / self.share - 1)
+        while time.time() < end:
+            if self.should_stop():
+                raise KeyboardInterrupt
+            time.sleep(min(0.5, max(0.0, end - time.time())))

@@ -1,0 +1,273 @@
+// Autocorrect for English, from a fixed word list and fixed rules. No AI, nothing learned
+// from anywhere but the person's own "keep this word" presses, nothing sent anywhere.
+//
+//   const speller = makeSpeller({ pool: POOL, known: KNOWN });
+//   speller.fix('correkt', { before: 'this is ' })    // 'correct'
+//   speller.fix('bruh', { before: '' })               // null: left alone
+//
+// How a word is judged (qa/test_autocorrect.mjs holds every rule):
+//   1. Only a plain lower-case word of 5 to 20 letters (shorter ones are too ambiguous; the
+//      short list in typos.sys.mjs covers the common ones), on its own (not part of a hyphenated
+//      word, a name, a code, a contraction). Capitalised words, ALL CAPS, words with digits
+//      and anything with an apostrophe are never touched.
+//   2. A word that is in the dictionary, or in the everyday list below (slang, internet and
+//      tech words), or one the person has told Browsery to keep, is right as it stands.
+//   3. Otherwise every dictionary word of nearly the same length and the same first letter
+//      is priced by how many slips it would take to get from it to what was typed: a swapped
+//      pair, a key next to the right one, a doubled or missing double letter, a sound-alike
+//      letter (c/k, s/c, e/i ...) cost less than a random letter.
+//   4. The best candidate is used only if it is clearly the best: close enough for the length
+//      of the word, and at least twice as good as the next one (price and how common the word
+//      is both count). A tie, or a close second, means the word is left as typed. A slip in
+//      the last letter is never discounted, because that letter decides the ending.
+//   5. If the words just before it are also not English (more than one of the last three
+//      is unknown), the person is probably writing another language or code: nothing is changed.
+
+const KEYBOARD = ['qwertyuiop', 'asdfghjkl', 'zxcvbnm'];
+const NEAR = new Map();
+KEYBOARD.forEach((row, y) => [...row].forEach((ch, x) => {
+  const near = new Set();
+  KEYBOARD.forEach((other, oy) => [...other].forEach((och, ox) => { if (och !== ch && Math.abs(oy - y) <= 1 && Math.abs(ox - x) <= 1 + (oy === y ? 0 : 0)) near.add(och); }));
+  NEAR.set(ch, near);
+}));
+// letters that sound the same, or are mixed up in writing, in either order
+const SOUNDS = new Set(['ck', 'kc', 'sc', 'cs', 'zs', 'sz', 'ei', 'ie', 'ae', 'ea', 'ou', 'uo', 'ao', 'oa', 'au', 'ua', 'ey', 'ye', 'iy', 'yi', 'fv', 'vf', 'gj', 'jg', 'ph', 'hp', 'dt', 'td', 'bp', 'pb']);
+
+// how common a SCOWL size is: 10 = the commonest English words
+const FAMILIAR = new Map([[10, 1], [20, 0.6], [35, 0.15], [40, 0.05], [50, 0.03], [55, 0.015], [60, 0.01]]);
+
+// What people really type, that is not in a dictionary: left exactly as typed.
+const EVERYDAY = `
+lol lmao lmfao rofl omg omfg wtf wth smh tbh idk imo imho btw fyi afaik irl ikr tbf ngl fwiw brb gtg ttyl
+thx thanx thnx pls plz ty np yw nvm jk oof bruh bro sis fam yeet yeah yea yep yup nope nah ya yall gonna wanna gotta
+gimme lemme kinda sorta dunno hmm hmmm huh ugh meh yay woah whoa wow lmk dm dms pm pms
+ok okay okey ik ig ive id ill hes shes theyd youd wed
+app apps wifi wi-fi bluetooth online offline login logout signup signin username email emails url urls api apis sdk cli gui ui ux
+html css json xml yaml sql http https www dns ip tcp udp usb hdmi gpu cpu ram ssd hdd pdf png jpg jpeg gif webp svg mp3 mp4 mov avi mkv
+github gitlab bitbucket npm pip git repo repos commit commits readme config configs docker linux ubuntu debian windows macos ios android
+iphone ipad imac macbook airpods playstation xbox nintendo steam discord reddit tiktok youtube instagram snapchat whatsapp telegram twitter
+facebook google gmail chrome firefox safari edge opera browsery javascript typescript python rust golang java kotlin swift react vue angular
+nodejs webpack vite redux api's backend frontend fullstack devops username usernames cloud blockchain crypto bitcoin ethereum nft nfts
+emoji emojis meme memes vlog vlogs podcast podcasts livestream livestreams streamer streamers youtuber youtubers tiktoker selfie selfies hashtag hashtags
+unfollow unfriend upvote downvote upvotes downvotes retweet retweets subreddit subreddits
+website websites webpage webpages weblog blog blogs blogger bloggers inbox spam spammer spammers
+ebook ebooks smartphone smartphones laptop laptops desktop desktops touchscreen
+tho thru cuz cause coz bc bcz gr8 b4 u ur r k kk
+etc vs eg ie approx info infos pics pic bday bdays convo convos congrats pics prolly probs obvs totes ambi sec secs min mins hr hrs
+vid vids mic mics fav favs faves rec recs sub subs def deffo tbc tba asap eta rsvp faq faqs diy ceo cfo cto hq
+mhm uhh umm erm hmmm aww awww haha hahah hahaha hehe heh lolz lul kek
+dev devs sysadmin admin admins mod mods bot bots noob noobs pvp pve fps rpg mmo mmorpg moba esports
+vpn vpns ssl tls ssh sftp ftp oauth ldap saml jwt cors csrf xss
+grandma grandpa mom mum dad bf gf bff
+claude anthropic openai chatgpt gemini copilot midjourney radeon geforce nvidia ryzen thinkpad chromebook kindle alexa siri cortana
+nerf nerfed nerfs buffed grazie gracias danke merci arigato spasibo namaste gamarjoba madloba
+kubernetes nginx postgres postgresql mongodb redis figma notion spotify netflix twitch minecraft fortnite roblox valorant pokemon genshin
+`.split(/\s+/).filter(Boolean);
+
+// how far ahead of the runner-up the best candidate has to be
+const MARGIN = 2;
+
+// What a slip costs when it is a likely one (a full slip costs 1). Tuned against
+// qa/test_autocorrect.mjs: lower numbers fix more but wrongly fix more too.
+export const COSTS = { key: 0.8, sound: 0.7, swap: 0.7, double: 0.6 };
+
+const inRange = (n, low, high) => n >= low && n <= high;
+
+export function makeSpeller({ pool, known = '', keep = [] }) {
+  const words = new Map();                    // dictionary word -> SCOWL size
+  const byLetter = new Map();                 // first letter -> [[word, size]]
+  for (const [size, text] of pool) {
+    for (const word of text.split(' ')) {
+      if (!word || words.has(word)) continue;
+      words.set(word, size);
+      const letter = word[0];
+      if (!byLetter.has(letter)) byLetter.set(letter, []);
+      byLetter.get(letter).push([word, size]);
+    }
+  }
+  const knownExtra = new Set(known ? known.split(' ') : []);
+  const everyday = new Set(EVERYDAY);
+  const kept = new Set(keep);
+
+  const SUFFIXES = ['s', 'es', 'ed', 'd', 'ing', 'er', 'ers', 'or', 'ors', 'ly', 'ness', 'ment', 'ments', 'ize', 'ise', 'ized', 'ised', 'izing', 'ising', 'izes', 'ises', 'ization', 'isation', 'ation', 'ations', 'able', 'ity', 'ish', 'ful', 'less', 'ist', 'ists', 'ism', 'isms', 'al', 'ic', 'y'];
+  const listed = word => words.has(word) || knownExtra.has(word) || everyday.has(word) || kept.has(word);
+  // a word that is a known word plus an ending (encodings, romanized), or two known words
+  // run together (servicemark, numbersign), is not a slip
+  function isKnown(word) {
+    if (listed(word)) return true;
+    for (const ending of SUFFIXES) {
+      if (word.length - ending.length >= 4 && word.endsWith(ending)) {
+        const stem = word.slice(0, -ending.length);
+        if (listed(stem) || listed(stem + 'e') || (stem.length > 4 && stem[stem.length - 1] === stem[stem.length - 2] && listed(stem.slice(0, -1)))) return true;
+      }
+    }
+    for (let at = 3; at <= word.length - 3; at++) if (listed(word.slice(0, at)) && listed(word.slice(at))) return true;
+    return false;
+  }
+
+  // The slips between a typed word and a dictionary word (restricted Damerau-Levenshtein): how
+  // many there are and what they cost, cheap ones being a swapped pair, a key next to the
+  // right one, a doubled letter, a sound-alike letter. Null if the cost is above the cap.
+  function slips(typed, word, cap) {
+    const n = typed.length; const m = word.length;
+    if (Math.abs(n - m) > 2) return null;
+    let prev2 = null; let prevCount2 = null;
+    let prev = new Array(m + 1); let prevCount = new Array(m + 1);
+    for (let j = 0; j <= m; j++) { prev[j] = j; prevCount[j] = j; }
+    for (let i = 1; i <= n; i++) {
+      const row = new Array(m + 1); const count = new Array(m + 1);
+      row[0] = i; count[0] = i;
+      let low = row[0];
+      for (let j = 1; j <= m; j++) {
+        const a = typed[i - 1]; const b = word[j - 1];
+        let sub;
+        if (a === b) sub = 0;
+        // the last letter decides the ending (happen, happens, happened): no discount there
+        else if (i < n && NEAR.get(a)?.has(b)) sub = COSTS.key;
+        else if (i < n && SOUNDS.has(a + b)) sub = COSTS.sound;
+        else sub = 1;
+        // typed has a letter too many: cheap when it doubles its neighbour (a slip of the finger)
+        const extra = a === typed[i - 2] || a === typed[i] ? COSTS.double : 1;
+        // typed misses a letter: cheap when the word has that letter twice in a row
+        const missing = b === word[j - 2] || b === word[j] ? COSTS.double : 1;
+        let best = prev[j - 1] + sub; let edits = prevCount[j - 1] + (a === b ? 0 : 1);
+        const tryOption = (cost, plus, from) => { if (cost < best - 1e-9 || (Math.abs(cost - best) < 1e-9 && plus < edits)) { best = cost; edits = plus; } };
+        tryOption(prev[j] + extra, prevCount[j] + 1);
+        tryOption(row[j - 1] + missing, count[j - 1] + 1);
+        if (prev2 && i > 1 && j > 1 && a === word[j - 2] && typed[i - 2] === b) tryOption(prev2[j - 2] + COSTS.swap, prevCount2[j - 2] + 1);
+        row[j] = best; count[j] = edits;
+        if (best < low) low = best;
+      }
+      if (low > cap) return null;
+      prev2 = prev; prevCount2 = prevCount; prev = row; prevCount = count;
+    }
+    return prev[m] <= cap ? { cost: prev[m], edits: prevCount[m] } : null;
+  }
+
+  // a common word that is a little further away than the cap lets a candidate be
+  function commonerNear(typed, edits) {
+    for (const [word, size] of byLetter.get(typed[0]) || []) {
+      if (size > 20 || Math.abs(word.length - typed.length) > 2) continue;
+      const result = slips(typed, word, 2.2);
+      if (result && result.edits <= edits) return true;
+    }
+    return false;
+  }
+
+  function candidates(typed) {
+    const n = typed.length;
+    // a short word may be one slip off, a long one two
+    const allowed = n <= 7 ? 1 : 2;
+    // two slips only when at least one is a likely kind
+    const cap = n <= 7 ? 1 : 1.7;
+    const found = [];
+    let endingOnly = false;
+    const consider = (word, size, cost, edits) => {
+      if (edits > allowed) return;
+      found.push({ word, size, cost, edits, score: FAMILIAR.get(size) / Math.pow(cost, 1.6) });
+    };
+    for (const [word, size] of byLetter.get(typed[0]) || []) {
+      const result = slips(typed, word, cap);
+      if (!result) continue;
+      // the last letter decides the ending (encodings, misspelt): a difference only there is
+      // more likely another form of a word than a slip
+      // (and then nothing is used: the word may well be that other form)
+      if (typed.slice(0, -1) === word.slice(0, -1) || typed === word.slice(0, -1) || typed.slice(0, -1) === word) { endingOnly = true; continue; }
+      // a word that is only the start of a longer one is more likely cut short on purpose
+      if (word.length > n && word.startsWith(typed) && (word.length - n >= 2 || n < 5)) continue;
+      consider(word, size, result.cost, result.edits);
+    }
+    // the first two letters swapped is the one slip allowed at the start
+    if (typed[1] && typed[1] !== typed[0]) {
+      const swapped = typed[1] + typed[0] + typed.slice(2);
+      if (words.has(swapped)) consider(swapped, words.get(swapped), COSTS.swap, 1);
+    }
+    // fewer slips beat more slips: a word one slip away is never passed over for one two away
+    if (endingOnly) return [];
+    const fewest = Math.min(...found.map(option => option.edits));
+    const nearest = found.filter(option => option.edits === fewest).sort((a, b) => b.score - a.score);
+    // ...unless the nearest is a rare word and a far commoner one is only one slip further:
+    // which was meant (definatly: defiantly or definitely?) cannot be told, so neither is used
+    if (nearest.length && nearest[0].size >= 35 && (found.some(option => option.size <= 20 && option.edits === fewest + 1) || commonerNear(typed, fewest + 1))) return [];
+    return nearest;
+  }
+
+  // The word put right, or null to leave it. `before` is the text just before the word.
+  function fix(word, { before = '' } = {}) {
+    if (typeof word !== 'string' || !inRange(word.length, 5, 20) || !/^[a-z]+$/.test(word)) return null;
+    if (listed(word)) return null;
+    // a word that only looks like an ending or two words run together is left alone, unless a
+    // very common word is one slip away (occuring, somthing): then it is far more likely a slip
+    const derived = isKnown(word);
+    // already typed in this box: meant
+    if (new RegExp(`(^|[^a-z])${word}([^a-z]|$)`, 'i').test(String(before))) return null;
+    if (/(.)\1\1/.test(word)) {
+      // stretched for emphasis (yesss, nooo, amazinggg): a vowel or the last letter drawn out
+      if (/([aeiouy])\1\1/.test(word) || /(.)\1\1$/.test(word)) return null;
+      // a key held down mid-word (tommmorow, helllo): judged with the run cut to two letters, then one
+      for (const times of [2, 1]) {
+        const shorter = word.replace(/(.)\1{2,}/g, (_, letter) => letter.repeat(times));
+        if (shorter.length < 5) continue;
+        // only a dictionary word is put in; a slang or kept word is left as typed
+        if (words.has(shorter)) return shorter;
+        if (listed(shorter)) return null;
+        const fixed = fix(shorter, { before });
+        if (fixed) return fixed;
+      }
+      return null;
+    }
+    // other languages and code: more than one unknown word among the last three
+    const lately = String(before).split(/\s+/).filter(Boolean).slice(-3);
+    let strange = 0;
+    for (const earlier of lately) { const bare = earlier.replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, ''); if (bare.length >= 3 && /^[a-z]+$/.test(bare) && !isKnown(bare)) strange++; }
+    if (strange >= 2) return null;
+    // the start of a word the person may well mean (youtub, instagr): left as it is
+    for (const name of everyday) if (name.length > word.length && name.startsWith(word)) return null;
+    const options = candidates(word);
+    if (!options.length) return null;
+    const [first, second] = options;
+    if (derived && !(first.size === 10 && first.edits === 1)) return null;
+    // clearly ahead of the next one, and common enough to be what was meant
+    if (second && first.score < second.score * MARGIN) return null;
+    if (first.size > 40 && first.score < 0.5) return null;
+    return first.word;
+  }
+
+  // For the writing bar's Grammar, which someone asks for on purpose: the same fix, and when that
+  // leaves a word that is not in the dictionary (tomrow: "tom" + "row" passes as two words run
+  // together), a look a little further, up to two slips, among common words only, used when one
+  // answer is clearly ahead of the rest.
+  function boldFix(word) {
+    if (typeof word !== 'string' || !inRange(word.length, 5, 20) || !/^[a-z]+$/.test(word)) return null;
+    if (listed(word)) return null;
+    const regular = fix(word);
+    if (regular) return regular;
+    if (/(.)\1\1/.test(word)) return null;
+    for (const name of everyday) if (name.length > word.length && name.startsWith(word)) return null;
+    // letters left out (tomrow, basicly, minuts) are the commonest slip when typing fast
+    const within = (short, long) => { let at = 0; for (const letter of long) if (letter === short[at]) at++; return at === short.length; };
+    // a word made of known parts (uptime, preload, rewatch) is only put right when it is plainly
+    // a common word with letters left out
+    const derived = isKnown(word);
+    const found = [];
+    for (const [candidate, size] of byLetter.get(word[0]) || []) {
+      if (size > 35) continue;
+      const result = slips(word, candidate, 2);
+      if (!result || result.edits > 2 || (word.length <= 5 && result.edits > 1)) continue;
+      const leftOut = candidate.length - word.length === result.edits && within(word, candidate);
+      if (derived && !leftOut) continue;
+      // two slips of any other kind (uptime/upside, preload/payload) are as likely a word Browsery
+      // doesn't know: only cheap ones (a key next door, a swapped pair, a doubled letter) count
+      if (result.edits === 2 && !leftOut && result.cost > 1.5) continue;
+      const cost = result.cost * (leftOut ? 0.7 : 1);
+      found.push({ word: candidate, size, edits: result.edits, score: FAMILIAR.get(size) / Math.pow(Math.max(cost, 0.5), 1.6) });
+    }
+    if (!found.length) return null;
+    const fewest = Math.min(...found.map(option => option.edits));
+    const [first, second] = found.filter(option => option.edits === fewest).sort((a, b) => b.score - a.score);
+    if (second && first.score < second.score * MARGIN) return null;
+    return first.word;
+  }
+
+  return { fix, boldFix, isKnown, words, keep: word => kept.add(word), debug: candidates };
+}

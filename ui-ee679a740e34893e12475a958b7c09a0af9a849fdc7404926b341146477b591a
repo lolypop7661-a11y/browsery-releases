@@ -1,0 +1,194 @@
+"""The student model (Qwen2.5 0.5B) with Browsery Neural's adapter: loading, training a part, scoring,
+saving, averaging parts and writing the merged model for Browsery. Shared by the helper and the hub.
+
+Everyone uses the same LoRA settings (the coordinator's `training`), and the starting adapter of every
+version comes from the hub, so parts trained on different PCs can be averaged.
+"""
+import math
+import os
+import random
+
+import torch
+from safetensors.torch import load_file, save_file
+
+from tasks import messages
+
+
+def device():
+    if torch.cuda.is_available():
+        return 'cuda', (torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
+    return 'cpu', torch.float32
+
+
+def load(training, adapter_file=None, trainable=True, memory_gb=None, init_seed=20261128):
+    """The student with the adapter in `adapter_file` (or a fresh one, the same on every PC)."""
+    from peft import LoraConfig, get_peft_model, set_peft_model_state_dict
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    dev, dtype = device()
+    if dev == 'cuda' and memory_gb:
+        total = torch.cuda.get_device_properties(0).total_memory / 2**30
+        torch.cuda.set_per_process_memory_fraction(min(1.0, memory_gb / total))
+    tok = AutoTokenizer.from_pretrained(training['student'])
+    tok.padding_side = 'left'
+    if tok.pad_token is None:
+        tok.pad_token = tok.eos_token
+    base = AutoModelForCausalLM.from_pretrained(training['student'], dtype=dtype).to(dev)
+    lora = training['lora']
+    torch.manual_seed(init_seed)
+    model = get_peft_model(base, LoraConfig(r=lora['rank'], lora_alpha=lora['alpha'], lora_dropout=lora['dropout'],
+                                            target_modules=lora['targets'], task_type='CAUSAL_LM'))
+    if adapter_file:
+        set_peft_model_state_dict(model, {k: v.clone() for k, v in load_file(adapter_file, device=dev).items()})
+    if trainable:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={'use_reentrant': False})
+        model.enable_input_require_grads()
+    return model, tok, dev
+
+
+def adapter_state(model):
+    from peft import get_peft_model_state_dict
+    return {k: v.detach().to('cpu', torch.float16).contiguous() for k, v in get_peft_model_state_dict(model).items()}
+
+
+def save_adapter(model, path):
+    save_file(adapter_state(model), path)
+
+
+def set_adapter(model, state):
+    """Puts these adapter weights in the model. Copies: the model's own weights must never share memory
+    with `state` (peft may adopt the tensors it is given, and training or the next set_adapter would then
+    change `state` too)."""
+    from peft import set_peft_model_state_dict
+    dev = next(model.parameters()).device
+    set_peft_model_state_dict(model, {k: v.detach().to(dev, copy=True) for k, v in state.items()})
+
+
+def average(states, weights=None):
+    """The mean of several adapters (the same shapes), weighted by `weights`."""
+    weights = weights or [1.0] * len(states)
+    total = sum(weights)
+    out = {}
+    for key in states[0]:
+        out[key] = sum(s[key].float() * (w / total) for s, w in zip(states, weights)).to(torch.float16)
+    return out
+
+
+def encode(tok, example, max_len):
+    prompt = tok.apply_chat_template(messages(example['task'], example['input']), add_generation_prompt=True, tokenize=False)
+    full = tok.apply_chat_template(messages(example['task'], example['input'], example['output']), tokenize=False)
+    p = tok(prompt, add_special_tokens=False)['input_ids']
+    f = tok(full, add_special_tokens=False)['input_ids'][:max_len]
+    return f, [-100] * min(len(p), len(f)) + f[len(p):]
+
+
+def batches(tok, examples, size, max_len, rnd):
+    """Batches padded on the left: every answer ends in the same place, so the loss needs the word scores
+    of the last positions only."""
+    order = [e for e in examples]
+    rnd.shuffle(order)
+    for i in range(0, len(order) - size + 1, size):
+        rows = [encode(tok, e, max_len) for e in order[i:i + size]]
+        rows = [r for r in rows if any(x != -100 for x in r[1])]
+        if not rows:
+            continue
+        n = max(len(r[0]) for r in rows)
+        ids = torch.full((len(rows), n), tok.pad_token_id)
+        labels = torch.full((len(rows), n), -100)
+        mask = torch.zeros((len(rows), n), dtype=torch.long)
+        for j, (a, b) in enumerate(rows):
+            ids[j, n - len(a):] = torch.tensor(a)
+            labels[j, n - len(b):] = torch.tensor(b)
+            mask[j, n - len(a):] = 1
+        yield ids, labels, mask
+
+
+def answer_loss(model, ids, labels, mask, dev):
+    ids, labels, mask = ids.to(dev), labels.to(dev), mask.to(dev)
+    answer = int((labels != -100).sum(dim=1).max())
+    keep = min(ids.shape[1], answer + 1)
+    positions = (mask.cumsum(-1) - 1).clamp(min=0)
+    logits = model(input_ids=ids, attention_mask=mask, position_ids=positions, logits_to_keep=keep).logits[:, :-1].float()
+    targets = labels[:, ids.shape[1] - keep + 1:]
+    return torch.nn.functional.cross_entropy(logits.reshape(-1, logits.shape[-1]), targets.reshape(-1), ignore_index=-100)
+
+
+def train(model, tok, dev, examples, steps, batch, lr, max_len, seed, before_step=None, after_step=None):
+    """`steps` steps over `examples`; before_step()/after_step(seconds) let the quiet keeper pace it.
+    Returns the mean loss of the first and the last tenth of the steps."""
+    rnd = random.Random(seed)
+    torch.manual_seed(seed)
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=lr)
+    model.train()
+    losses = []
+    while len(losses) < steps:
+        progressed = False
+        for ids, labels, mask in batches(tok, examples, batch, max_len, rnd):
+            if before_step:
+                before_step()
+            try:
+                loss = answer_loss(model, ids, labels, mask, dev)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
+            except torch.OutOfMemoryError:
+                opt.zero_grad(set_to_none=True)
+                if dev == 'cuda':
+                    torch.cuda.empty_cache()
+                if batch == 1:
+                    raise
+                batch = max(1, batch // 2)
+                progressed = True
+                break
+            opt.zero_grad(set_to_none=True)
+            if after_step:
+                after_step()
+            value = float(loss)
+            if math.isfinite(value):
+                losses.append(value)
+            progressed = True
+            if len(losses) >= steps:
+                break
+        if not progressed:
+            break
+    tenth = max(1, len(losses) // 10)
+    return {'steps': len(losses), 'first': sum(losses[:tenth]) / tenth if losses else None, 'last': sum(losses[-tenth:]) / tenth if losses else None, 'batch': batch}
+
+
+@torch.no_grad()
+def check_losses(model, tok, dev, cases, max_len, batch=8):
+    """The loss on the check examples of each task, and on all of them ('all')."""
+    out = {}
+    for task in sorted({c['task'] for c in cases}):
+        out[task] = check_loss(model, tok, dev, [c for c in cases if c['task'] == task], max_len, batch)
+    out['all'] = sum(out[t] * sum(1 for c in cases if c['task'] == t) for t in out) / max(1, len(cases))
+    return out
+
+
+@torch.no_grad()
+def check_loss(model, tok, dev, cases, max_len, batch=8):
+    model.eval()
+    total, count = 0.0, 0
+    for i in range(0, len(cases), batch):
+        for ids, labels, mask in batches(tok, cases[i:i + batch], len(cases[i:i + batch]), max_len, random.Random(0)):
+            n = int((labels != -100).sum())
+            total += float(answer_loss(model, ids, labels, mask, dev)) * n
+            count += n
+    model.train()
+    return total / max(1, count)
+
+
+def write_model(training, adapter_file, folder, out_file):
+    """The student with the adapter merged in, as Browsery Neural's GGUF file."""
+    from peft import PeftModel  # noqa: F401
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from export_gguf import main as write_gguf
+    import shutil
+    merged = os.path.join(folder, 'merged')
+    shutil.rmtree(merged, ignore_errors=True)
+    model, tok, _ = load(training, adapter_file, trainable=False)
+    model = model.merge_and_unload().to('cpu', torch.float32)
+    model.save_pretrained(merged, safe_serialization=True)
+    AutoTokenizer.from_pretrained(training['student']).save_pretrained(merged)
+    del model
+    write_gguf(merged, out_file, 'Browsery Neural')
+    shutil.rmtree(merged, ignore_errors=True)

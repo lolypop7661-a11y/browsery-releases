@@ -1,0 +1,242 @@
+"""Browsery Neural Helper: this PC trains small parts of Browsery Neural for everyone, quietly.
+
+It asks Browsery's site for a job (which public examples, from which version of the model), trains on
+them in short bursts paced by the quiet keeper (quiet.py), and sends back the part it learned: about
+17 MB of adapter weights. Nothing of yours is sent: the examples come from public datasets, and the
+only things that leave this PC are the part and how training went (steps, loss, the graphics card's name).
+
+Everything lives in %USERPROFILE%\\BrowseryNeuralHelper (status.json is what Browsery's Settings show).
+Stop: a file named STOP there (Browsery's Stop button, or Stop Helper), Ctrl+C, or closing the window.
+
+    python helper.py --accept          use the settings the quiet keeper picks for this PC
+    python helper.py                   only show what it would pick
+"""
+import argparse
+import json
+import math
+import os
+import secrets
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+import quiet  # noqa: E402
+
+HOME = Path(os.environ.get('BROWSERY_HELPER_HOME', Path.home() / 'BrowseryNeuralHelper'))
+SITE = os.environ.get('BROWSERY_NEURAL_SITE', 'https://browsery.pages.dev').rstrip('/')
+VERSION = 1
+STATE = {'state': 'starting', 'why': '', 'parts_done': 0, 'parts_sent': 0, 'parts_stale': 0}
+LOCK = None
+
+
+def log(*parts):
+    line = time.strftime('%Y-%m-%d %H:%M:%S ') + ' '.join(str(p) for p in parts)
+    print(line, flush=True)
+    with open(HOME / 'helper.log', 'a', encoding='utf-8') as f:
+        f.write(line + '\n')
+
+
+def status(**patch):
+    STATE.update(patch, updated=time.time())
+    tmp = HOME / 'status.json.tmp'
+    tmp.write_text(json.dumps(STATE, indent=1), encoding='utf-8')
+    os.replace(tmp, HOME / 'status.json')
+
+
+def should_stop():
+    return (HOME / 'STOP').exists()
+
+
+def only_one():
+    global LOCK
+    LOCK = open(HOME / 'helper.lock', 'a+')
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            LOCK.seek(0)
+            msvcrt.locking(LOCK.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(LOCK.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def client_id():
+    path = HOME / 'client.json'
+    try:
+        value = json.loads(path.read_text())['client']
+        if len(value) == 32:
+            return value
+    except Exception:
+        pass
+    value = secrets.token_hex(16)
+    path.write_text(json.dumps({'client': value}))
+    return value
+
+
+def call(method, path, body=None, headers=None, timeout=120):
+    data = json.dumps(body).encode() if isinstance(body, dict) else body
+    req = urllib.request.Request(SITE + path, data=data, method=method, headers={'content-type': 'application/json', 'user-agent': f'BrowseryNeuralHelper/{VERSION}', **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            return res.status, json.loads(res.read() or b'{}')
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, json.loads(error.read() or b'{}')
+        except Exception:
+            return error.code, {}
+
+
+def download(url, dest):
+    if dest.exists():
+        return dest
+    tmp = Path(str(dest) + '.part')
+    req = urllib.request.Request(url, headers={'user-agent': f'BrowseryNeuralHelper/{VERSION}'})
+    with urllib.request.urlopen(req, timeout=300) as res, open(tmp, 'wb') as out:
+        while True:
+            chunk = res.read(1 << 20)
+            if not chunk:
+                break
+            out.write(chunk)
+    os.replace(tmp, dest)
+    return dest
+
+
+def nap(seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        if should_stop():
+            raise KeyboardInterrupt
+        time.sleep(2)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--accept', action='store_true', help='train with the settings picked for this PC')
+    parser.add_argument('--jobs', type=int, default=0, help='stop after this many parts (0 = keep going)')
+    parser.add_argument('--allow-cpu', action='store_true', help=argparse.SUPPRESS)   # tests only
+    args = parser.parse_args()
+    HOME.mkdir(parents=True, exist_ok=True)
+    (HOME / 'STOP').unlink(missing_ok=True)
+    if not only_one():
+        print('The helper is already running. This copy closes; the other keeps going.', flush=True)
+        return
+    try:
+        import psutil
+        p = psutil.Process()
+        p.nice(psutil.IDLE_PRIORITY_CLASS if os.name == 'nt' else 19)
+    except Exception:
+        pass
+    specs = quiet.specs()
+    settings = quiet.plan(specs)
+    if args.allow_cpu and not settings['train']:
+        settings = {'train': True, 'share': 0.5, 'max_share': 0.5, 'batch': 2, 'memory_gb': None, 'charging_only': False, 'why': 'test run on the processor'}
+    status(specs=specs, plan=settings, accepted=args.accept)
+    log(f'this PC: {specs}')
+    log(f'settings: {settings["why"]}')
+    if not settings['train']:
+        status(state='not-suitable', why=settings['why'])
+        return
+    if not args.accept:
+        status(state='ready', why='Waiting for you to accept the settings.')
+        print('Run with --accept to train with these settings.')
+        return
+
+    import torch
+    import data
+    import model as M
+    try:
+        torch.set_num_threads(2)
+    except Exception:
+        pass
+    keeper = quiet.QuietKeeper(settings, log, should_stop)
+    base = keeper.baseline()
+    log(f'the card before training: {base}')
+    client = client_id()
+    loaded = None          # (version, model, tok, dev, base adapter state)
+    done = 0
+    try:
+        while not should_stop():
+            code, job = call('POST', '/api/neural/job', {'client': client, 'specs': specs})
+            if code != 200 or job.get('wait') or not job.get('id'):
+                wait = int(job.get('wait') or 300) if code == 200 else 300
+                status(state='waiting', why=job.get('why') or f'the site answered {code}')
+                log(f'no job ({job.get("why") or code}); asking again in {min(wait, 900) // 60} min')
+                nap(min(wait, 900))
+                continue
+            training = job['training']
+            version = job['version']
+            status(state='training', why='', version=version, job=job['id'])
+            log(f'job {job["id"][:8]}: {job["steps"]} steps on {", ".join(s["name"] for s in job["sources"])} for version {version}')
+            if not loaded or loaded[0] != version:
+                adapters = HOME / 'adapters'
+                adapters.mkdir(exist_ok=True)
+                for old in adapters.glob('v*.safetensors'):
+                    if old.name != f'v{version}.safetensors':
+                        old.unlink(missing_ok=True)
+                path = download(job['adapter'], adapters / f'v{version}.safetensors')
+                from safetensors.torch import load_file
+                base_state = {k: v.clone() for k, v in load_file(str(path)).items()}
+                if loaded:
+                    model, tok, dev = loaded[1], loaded[2], loaded[3]
+                else:
+                    model, tok, dev = M.load(training, None, trainable=True, memory_gb=settings.get('memory_gb'))
+                loaded = (version, model, tok, dev, base_state)
+            version, model, tok, dev, base_state = loaded
+            M.set_adapter(model, base_state)          # every part starts from the published version
+            # an even share of every task (a page of web text gives far more grammar examples than a page
+            # of summaries)
+            by_task = {}
+            for source in job['sources']:
+                for example in data.examples(source, seed=job['seed']):
+                    by_task.setdefault(example['task'], []).append(example)
+            quota = max(8, (job['steps'] * settings['batch']) // max(1, len(by_task)) + 1)
+            examples = [e for items in by_task.values() for e in items[:quota]]
+            counts = {task: min(len(items), quota) for task, items in by_task.items()}
+            if len(examples) < settings['batch'] * 4:
+                log('too few examples in this job; skipping it')
+                continue
+            started = time.time()
+            result = M.train(model, tok, dev, examples, job['steps'], settings['batch'], training['lr'], training['max_len'], job['seed'],
+                             before_step=keeper.before_step, after_step=keeper.after_step)
+            if not result['steps'] or result['last'] is None or not math.isfinite(result['last']):
+                log('training went wrong on this job; skipping it')
+                continue
+            part = HOME / 'part.safetensors'
+            M.save_adapter(model, str(part))
+            metrics = {**result, 'examples': len(examples), 'tasks': counts, 'seconds': round(time.time() - started), 'gpu': specs['gpu'], 'share': round(keeper.share, 3),
+                       'temp': (keeper.now or {}).get('temp'), 'helper': VERSION}
+            done += 1
+            code, answer = call('PUT', f'/api/neural/result/{job["id"]}?client={client}', part.read_bytes(),
+                                {'content-type': 'application/octet-stream', 'x-neural-metrics': json.dumps(metrics)}, timeout=600)
+            if code == 200:
+                STATE['parts_sent'] += 1
+                log(f'part sent: loss {result["first"]:.3f} → {result["last"]:.3f} in {metrics["seconds"]} s')
+            elif code == 409:
+                STATE['parts_stale'] += 1
+                log(f'part not needed any more: {answer.get("error")}')
+            else:
+                log(f'could not send the part ({code}): {answer}')
+            status(parts_done=done, share=keeper.share, reading=keeper.now, last=time.time())
+            if args.jobs and done >= args.jobs:
+                break
+    except KeyboardInterrupt:
+        pass
+    status(state='stopped', why='')
+    log('stopped')
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception:
+        import traceback
+        HOME.mkdir(parents=True, exist_ok=True)
+        log('the helper hit a problem:\n' + traceback.format_exc())
+        status(state='error', why=traceback.format_exc().strip().splitlines()[-1][:300])
+        raise

@@ -1,0 +1,92 @@
+"""The examples of a job, read from public datasets with Hugging Face's dataset service (a page of
+100 rows at a time: nothing big is downloaded) and turned into Browsery's tasks.
+
+  grammar    FineWeb-Edu (ODC-By): clean sentences with realistic mistakes put in (corrupt.py);
+             the clean sentence is the answer
+  coedit     Grammarly's CoEdIT (Apache 2.0): its grammar fixes become Grammar, its paraphrases and
+             clarity and coherence edits become Rewrite
+  summaries  CNN/DailyMail 3.0.0 (Apache 2.0): an article and its author-written highlights become
+             Summarize
+"""
+import json
+import random
+import re
+import time
+import urllib.parse
+import urllib.request
+
+from corrupt import corrupt
+
+SERVICE = 'https://datasets-server.huggingface.co/rows'
+COEDIT = {'gec': 'grammar', 'paraphrase': 'rewrite', 'clarity': 'rewrite', 'coherence': 'rewrite'}
+
+
+def rows(dataset, config, split, offset, length=100, tries=5):
+    url = SERVICE + '?' + urllib.parse.urlencode({'dataset': dataset, 'config': config, 'split': split, 'offset': offset, 'length': length})
+    for attempt in range(tries):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as res:
+                return [r['row'] for r in json.loads(res.read()).get('rows', [])]
+        except Exception:
+            if attempt == tries - 1:
+                raise
+            time.sleep(3 * (attempt + 1))
+    return []
+
+
+def _sentences(text, rnd):
+    for para in re.split(r'\n+', text or ''):
+        para = re.sub(r'\s+', ' ', para).strip()
+        if len(para) < 40 or re.search(r'https?://|www\.|@\w|[{}<>|#_]', para):
+            continue
+        if sum(c.isalpha() for c in para) / len(para) < 0.75 or sum(ord(c) > 127 for c in para) > 3:
+            continue
+        parts = re.split(r'(?<=[.!?])\s+(?=[A-Z])', para)
+        start = rnd.randrange(len(parts))
+        take = ' '.join(parts[start:start + rnd.choice([1, 1, 2, 3])])
+        if 30 <= len(take) <= 400 and take[0].isupper() and take[-1] in '.!?':
+            yield take
+
+
+def _coedit(row):
+    task = COEDIT.get(row.get('task'))
+    src, tgt = str(row.get('src') or ''), str(row.get('tgt') or '').strip()
+    if not task or ': ' not in src[:160] or not tgt:
+        return None
+    text = src.split(': ', 1)[1].strip()   # "Improve the grammaticality: <text>"
+    if not text or len(text) > 1200:
+        return None
+    return {'task': task, 'input': text, 'output': tgt}
+
+
+def _summary(row):
+    article = re.sub(r'^.{0,80}?\(CNN\)\s*(--)?\s*', '', str(row.get('article') or '')).strip()
+    article = re.sub(r'^By \. .{0,120}? \. (PUBLISHED: .{0,80}? \. \| \. UPDATED: .{0,80}? \. )?', '', article).strip()
+    highlights = [h.strip().rstrip('.') + '.' for h in str(row.get('highlights') or '').split('\n') if h.strip()]
+    if not highlights or not (400 <= len(article) <= 2200):
+        return None
+    return {'task': 'summarize', 'input': article, 'output': ' '.join(highlights)}
+
+
+def examples(source, seed=0):
+    """All usable examples of a job's source (a few hundred)."""
+    rnd = random.Random(seed)
+    out = []
+    for offset in source['offsets']:
+        page = rows(source['dataset'], source['config'], source['split'], int(offset), int(source.get('length', 100)))
+        for row in page:
+            if source['name'] == 'grammar':
+                if row.get('language') not in (None, 'en'):
+                    continue
+                for text in _sentences(row.get('text'), rnd):
+                    out.append({'task': 'grammar', 'input': corrupt(text, rnd), 'output': text})
+            elif source['name'] == 'coedit':
+                item = _coedit(row)
+                if item:
+                    out.append(item)
+            elif source['name'] == 'summaries':
+                item = _summary(row)
+                if item:
+                    out.append(item)
+    rnd.shuffle(out)
+    return out

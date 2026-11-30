@@ -1,0 +1,6 @@
+@echo off
+rem Asks the Browsery Neural Helper to stop after the step it is on.
+if not exist "%USERPROFILE%\BrowseryNeuralHelper" mkdir "%USERPROFILE%\BrowseryNeuralHelper"
+type nul > "%USERPROFILE%\BrowseryNeuralHelper\STOP"
+echo The helper stops in a moment.
+timeout /t 3 >nul
