@@ -5472,6 +5472,10 @@ ${permission}`, { origin, permission, decision: "allow" });
     }
   };
   var uiPath = (base2, file) => PathUtils.join(base2, ...file.split("/"));
+  function onlyUiFiles(value) {
+    if (!value || typeof value !== "object" || !value.files || typeof value.files !== "object") return value;
+    return { ...value, files: Object.fromEntries(Object.entries(value.files).filter(([file]) => UI_FILE.test(file))) };
+  }
   function validUiManifest(value) {
     if (!value || typeof value !== "object" || !/^\d+\.\d+\.\d+$/.test(String(value.version || ""))) return false;
     if (!Number.isSafeInteger(value.build) || value.build <= 0 || !value.files || typeof value.files !== "object") return false;
@@ -5480,7 +5484,7 @@ ${permission}`, { origin, permission, decision: "allow" });
   }
   async function readLocalBuild() {
     try {
-      const build = await IOUtils.readJSON(PathUtils.join(uiRoot(), "build.json"));
+      const build = onlyUiFiles(await IOUtils.readJSON(PathUtils.join(uiRoot(), "build.json")));
       return validUiManifest(build) ? build : null;
     } catch {
       return null;
@@ -5538,7 +5542,7 @@ ${permission}`, { origin, permission, decision: "allow" });
       if (!await IOUtils.exists(backup)) return false;
       const info = await IOUtils.readJSON(PathUtils.join(backup, "backup.json")).catch(() => null);
       const local = await readLocalBuild();
-      if (info && local && true && 202611300930 !== local.build) return false;
+      if (info && local && true && 202611301047 !== local.build) return false;
       await IOUtils.remove(backup, { recursive: true, ignoreAbsent: true });
       log3?.(`interface update ${info?.toBuild || ""} confirmed`);
       return true;
@@ -5769,7 +5773,7 @@ ${permission}`, { origin, permission, decision: "allow" });
       const response = await fetch(`${channel()}ui-latest.json?t=${Date.now()}`, { cache: "no-store" });
       if (response.status === 404) return null;
       if (!response.ok) throw new Error(`update channel answered ${response.status}`);
-      const remote = await response.json();
+      const remote = onlyUiFiles(await response.json());
       if (!validUiManifest(remote)) throw new Error("interface update manifest is not valid");
       if (remote.version !== local.version || remote.build <= local.build) return { upToDate: true };
       const skip = await IOUtils.readJSON(uiSkip()).catch(() => null);
@@ -23479,7 +23483,7 @@ ${error2?.stack || ""}`);
       } catch {
       }
       try {
-        await IOUtils.writeJSON(marker, { at: Date.now(), build: 202611300930 });
+        await IOUtils.writeJSON(marker, { at: Date.now(), build: 202611301047 });
       } catch {
       }
       win.addEventListener("unload", () => {
@@ -23635,7 +23639,7 @@ ${error2?.stack || ""}`);
       ...bridge.desktop,
       product: "Browsery",
       version: "2.1.0",
-      build: 202611300930,
+      build: 202611301047,
       // The interface calls this once it is on screen: an update that just went in is
       // kept (shell/guard.js would otherwise put the previous files back), and files
       // no build lists any more are cleared out a little later.
@@ -23689,7 +23693,7 @@ ${error2?.stack || ""}`);
         } catch {
         }
         return [
-          `Browsery ${"2.1.0"} (build ${202611300930})`,
+          `Browsery ${"2.1.0"} (build ${202611301047})`,
           `Engine: Gecko ${Services.appinfo.platformVersion} on ${Services.appinfo.OS} ${Services.sysinfo.getProperty("version") || ""} ${Services.appinfo.XPCOMABI || ""}`.trim(),
           `Graphics: ${renderer || "unknown"}`,
           // whether the window itself is drawn by the graphics card ("WebRender") or by the processor ("WebRender (Software)")
